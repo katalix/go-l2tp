@@ -5,9 +5,13 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/go-kit/kit/log"
 	"github.com/katalix/go-l2tp/config"
+	"github.com/katalix/go-l2tp/l2tp"
 )
 
 func TestConfigParser(t *testing.T) {
@@ -82,4 +86,107 @@ func TestConfigParser(t *testing.T) {
 	}
 
 	os.Remove(pppdArgsPath)
+}
+
+type stubSession struct {
+	closed int32
+}
+
+func (s *stubSession) Close() {
+	atomic.AddInt32(&s.closed, 1)
+}
+
+type stubPseudowire struct {
+	session l2tp.Session
+	closed  int32
+}
+
+func (p *stubPseudowire) close() {
+	atomic.AddInt32(&p.closed, 1)
+}
+
+func (p *stubPseudowire) getSession() l2tp.Session {
+	return p.session
+}
+
+func TestHandleEventSessionUpWithoutTunnel(t *testing.T) {
+	app := &application{
+		logger:    log.NewNopLogger(),
+		sessionPW: make(map[string]map[string]pseudowire),
+	}
+	sess := &stubSession{}
+
+	app.HandleEvent(&l2tp.SessionUpEvent{
+		TunnelName:    "t1",
+		TunnelConfig:  &l2tp.TunnelConfig{},
+		SessionName:   "s1",
+		Session:       sess,
+		SessionConfig: &l2tp.SessionConfig{},
+	})
+	app.wg.Wait()
+
+	if got := atomic.LoadInt32(&sess.closed); got != 1 {
+		t.Fatalf("expected session Close() to be called once, got %d", got)
+	}
+}
+
+func TestHandleEventConcurrent(t *testing.T) {
+	app := &application{
+		logger:    log.NewNopLogger(),
+		sessionPW: make(map[string]map[string]pseudowire),
+	}
+
+	const numSessions = 16
+	app.HandleEvent(&l2tp.TunnelUpEvent{TunnelName: "t1"})
+
+	pws := make([]*stubPseudowire, numSessions)
+	for i := 0; i < numSessions; i++ {
+		name := fmt.Sprintf("s%d", i)
+		pws[i] = &stubPseudowire{session: &stubSession{}}
+		app.sessionPW["t1"][name] = pws[i]
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < numSessions; i++ {
+		i := i
+		name := fmt.Sprintf("s%d", i)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			app.HandleEvent(&l2tp.TunnelUpEvent{TunnelName: fmt.Sprintf("t-extra-%d", i)})
+			app.HandleEvent(&l2tp.TunnelDownEvent{TunnelName: fmt.Sprintf("t-extra-%d", i)})
+		}()
+		go func() {
+			defer wg.Done()
+			app.HandleEvent(&l2tp.SessionUpEvent{
+				TunnelName:    "t1",
+				TunnelConfig:  &l2tp.TunnelConfig{},
+				SessionName:   fmt.Sprintf("up-%d", i),
+				Session:       &stubSession{},
+				SessionConfig: &l2tp.SessionConfig{},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			app.HandleEvent(&l2tp.SessionDownEvent{
+				TunnelName:    "t1",
+				TunnelConfig:  &l2tp.TunnelConfig{},
+				SessionName:   name,
+				SessionConfig: &l2tp.SessionConfig{},
+			})
+		}()
+	}
+
+	wg.Wait()
+	app.HandleEvent(&l2tp.TunnelDownEvent{TunnelName: "t1"})
+	app.wg.Wait()
+
+	for i, pw := range pws {
+		if got := atomic.LoadInt32(&pw.closed); got != 1 {
+			t.Fatalf("session s%d: expected pseudowire close() once, got %d", i, got)
+		}
+	}
+	if _, ok := app.sessionPW["t1"]; ok {
+		t.Fatalf("expected tunnel t1 to be removed after TunnelDownEvent")
+	}
 }
